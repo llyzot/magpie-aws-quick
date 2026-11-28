@@ -45,6 +45,7 @@
  *   fast / balanced / smart / advanced  (X-Magpie-Effort maps to thinking_effort)
  */
 import path from 'node:path'
+import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { createOutpostManager } from './lib/outpost.mjs'
 import { handleChatCompletions, handleModels } from './lib/handler.mjs'
@@ -52,7 +53,7 @@ import { createSessionStore, SESSION_DEFAULTS } from './lib/sessions.mjs'
 import { MODELS } from './lib/translate.mjs'
 import {
   createSessionStore as createOAuthStore, createDirectBackend,
-  startOAuthLogin, takeDiscovery, keyForSession, accountIdentity, OAuthError, defaultStoreDir, oauthDeviceId, isDeviceId,
+  startOAuthLogin, peekDiscovery, discoveryFromStore, keyForSession, accountIdentity, OAuthError, defaultStoreDir, oauthDeviceId, isDeviceId,
 } from './lib/oauth.mjs'
 import { createCredManBackend, loadCredManSession, credManDeviceId } from './lib/credman.mjs'
 import { quickUsage } from './lib/usage.mjs'
@@ -214,7 +215,8 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
   }
   const startOAuthOpts = (signal, extra = {}) => ({
     stage: opts.buildStage || 'prod',
-    port: Number(opts.oauthPort) || undefined,
+    port: Number(opts.oauthPort || process.env.AWS_QUICK_OAUTH_PORT) || undefined,
+    host: opts.oauthHost || process.env.AWS_QUICK_OAUTH_HOST || undefined,
     timeoutMs: Number(opts.oauthTimeoutMs) || undefined,
     signal,
     fetchImpl: opts.fetchImpl,
@@ -275,14 +277,14 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
   // address-bar URL after login. A browser on another computer can't reach
   // the 127.0.0.1 callback: the first paste saves the hop-1 discovery fields
   // and asks for a second attempt, whose paste finishes the login.
-  function oauthPasteSignIn() {
+  function oauthPasteSignIn({ useSavedDiscovery = true, label, labels } = {}) {
     return {
       type: 'oauth',
-      label: '复制登录地址（不自动打开浏览器）',
-      labels: { zh: '复制登录地址（不自动打开浏览器）', 'zh-TW': '複製登錄地址（不自動打開瀏覽器）', en: "Copy sign-in link (don't open a browser)" },
+      label: label || '复制登录地址（远程/Docker 推荐）',
+      labels: labels || { zh: '复制登录地址（远程/Docker 推荐）', 'zh-TW': '複製登錄地址（遠程/Docker 推薦）', en: "Copy sign-in link (recommended for remote/Docker)" },
       authorize: async (_inputs, { signal } = {}) => {
         const dir = opts.sessionDir ?? defaultStoreDir()
-        const discovery = takeDiscovery(dir)
+        const discovery = useSavedDiscovery ? (peekDiscovery(dir) || discoveryFromStore(dir)) : null
         let started
         try {
           started = await startOAuthLogin(startOAuthOpts(signal, { discovery, dir }))
@@ -295,8 +297,8 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
           method: 'code',
           opened: true,
           instructions: discovery
-            ? '已记住上次的账号信息。复制下方链接到浏览器里登录，完成后把地址栏里的完整地址粘贴到下面。'
-            : '复制下方链接，到你要用的浏览器里打开并登录。登录完把浏览器地址栏里的完整地址粘贴到下面（页面打不开也没关系，复制地址就行）。',
+            ? '已记住上次的账号信息（单步即可完成）。复制下方链接到浏览器打开并点击允许，再把跳转后的地址（http://127.0.0.1:.../ ?code=...）粘贴到下面。'
+            : '复制下方链接到浏览器打开并登录。跳转到 localhost 提示打不开时，把地址栏完整地址粘贴到下面（首次需两步，之后只需一步）。',
           callback: async (code, { signal: s } = {}) => {
             const unwire = wireAbort(s, cancel)
             try {
@@ -305,7 +307,7 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
             } catch (e) {
               const msg = String(e?.message ?? e)
               if (e instanceof OAuthError && e.kind === 'discovery-saved') {
-                return { type: 'failed', error: '账号信息已记下。请再点一次「复制登录地址」，登录后把地址栏的地址粘贴回来（15 分钟内有效）。' }
+                return { type: 'failed', error: '账号租户信息已永久记住。请再点一次「复制登录地址」，打开新链接授权后把地址粘贴回来即可完成。' }
               }
               if (e instanceof OAuthError && e.kind === 'paste') return { type: 'failed', error: msg }
               if (e instanceof OAuthError && e.kind === 'abort') return { type: 'failed', error: '登录已取消' }
@@ -320,6 +322,16 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
       },
     }
   }
+  const isRemoteOrDocker = existsSync('/.dockerenv') || Boolean(process.env.MAGPIE_WEB_URL || process.env.MAGPIE_PUBLIC_URL)
+  const autoBrowserMethod = oauthSignIn({
+    label: '账号登录（浏览器 OAuth，无需桌面端）',
+    labels: { zh: '账号登录（浏览器 OAuth，无需桌面端）', 'zh-TW': '帳號登錄（瀏覽器 OAuth，無需桌面端）', en: 'Browser sign-in (OAuth, no desktop app)' },
+    instructions: '在打开的页面完成 Amazon 登录；如果打开的不是你要用的浏览器，复制下面的链接到那个浏览器里打开。登录需在本机完成。',
+  })
+  const pasteMethod = oauthPasteSignIn()
+  const oauthMethods = isRemoteOrDocker
+    ? [pasteMethod, autoBrowserMethod]
+    : [autoBrowserMethod, pasteMethod]
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -339,12 +351,7 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
       // subagents and auto-mode checks queued FIFO behind the longest turn.
       maxConcurrency: 8,
       methods: [
-        oauthSignIn({
-          label: '账号登录（浏览器 OAuth，无需桌面端）',
-          labels: { zh: '账号登录（浏览器 OAuth，无需桌面端）', 'zh-TW': '帳號登錄（瀏覽器 OAuth，無需桌面端）', en: 'Browser sign-in (OAuth, no desktop app)' },
-          instructions: '在打开的页面完成 Amazon 登录；如果打开的不是你要用的浏览器，复制下面的链接到那个浏览器里打开。登录需在本机完成。',
-        }),
-        oauthPasteSignIn(),
+        ...oauthMethods,
         {
           // No prompts and no key field: magpie calls authorize directly.
           // On Windows we first try reading the app's session straight from
