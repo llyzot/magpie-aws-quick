@@ -286,7 +286,7 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
       authorize: async (_inputs, { signal } = {}) => {
         const dir = opts.sessionDir ?? defaultStoreDir()
         const discovery = takeDiscovery(dir)
-        const useDeviceFlow = isRemoteOrDocker || process.env.AWS_QUICK_DEVICE_AUTH === '1'
+        const useDeviceFlow = process.env.AWS_QUICK_DEVICE_AUTH === '1'
         if (discovery && useDeviceFlow) {
           let started
           try {
