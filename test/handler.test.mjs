@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeQuick, defaultScript } from './helpers/fake-quick.mjs'
-import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, handleChatCompletions, handleModels } from '../lib/handler.mjs'
+import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels } from '../lib/handler.mjs'
 import { createSessionStore } from '../lib/sessions.mjs'
 import { byteLen, frameBytes, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 import { OutpostError } from '../lib/outpost.mjs'
@@ -1647,6 +1647,84 @@ test('non-advanced 502s are not retried', async () => {
     })
     assert.equal(r1.status, 502)
     assert.equal(f.state.userMessages.length, 1, 'exactly one upstream attempt')
+  } finally {
+    await f.close()
+  }
+})
+
+// ---------- client web_search disambiguation ----------
+
+test('client web_search / WebSearch tools add a per-turn clarification to custom_prompt', async () => {
+  const f = await startFakeQuick({})
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'websearch-note-acct', log: () => {} }
+    const tools = [
+      { type: 'function', function: { name: 'web_search', parameters: { type: 'object', properties: {} } } },
+      { type: 'function', function: { name: 'fetch_content', parameters: { type: 'object', properties: {} } } },
+    ]
+    const r1 = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'search latest release' }] },
+      outpostMgr: fakeMgr(f), sessions, options: opts,
+    })
+    assert.equal(r1.status, 200)
+    const rep1 = (await r1.json()).choices[0].message.content
+    const p1 = f.state.userMessages.at(-1).payload
+    assert.equal(p1.web_search_enabled, false)
+    assert.ok(p1.custom_prompt.includes(clientWebSearchNote([{ name: 'web_search' }])))
+    assert.match(p1.custom_prompt, /`web_search`/)
+
+    // Reused thread still gets the per-turn custom_prompt clarification without duplicating into text
+    const r2 = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        tools,
+        messages: [
+          { role: 'user', content: 'search latest release' },
+          { role: 'assistant', content: rep1 },
+          { role: 'user', content: 'check again' },
+        ],
+      },
+      outpostMgr: fakeMgr(f), sessions, options: opts,
+    })
+    assert.equal(r2.status, 200)
+    await r2.json()
+    const p2 = f.state.userMessages.at(-1).payload
+    assert.equal(p2.thread_id, p1.thread_id, 'second turn reuses thread')
+    assert.ok(p2.custom_prompt.includes('`web_search`'), 'clarification rides on reused turns via custom_prompt')
+    assert.ok(!p2.text.includes('Web search note:'), 'clarification stays out of thread text history')
+  } finally {
+    await f.close()
+  }
+})
+
+test('clientWebSearchNote matches WebSearch variants and stays silent for unrelated tools or tool_choice none', async () => {
+  assert.equal(clientWebSearchNote([{ name: 'Write' }, { name: 'fetch_content' }, { name: 'get_search_content' }]), '')
+  const multi = clientWebSearchNote([{ name: 'WebSearch' }, { name: 'brave_web_search' }, { name: 'WebSearch' }])
+  assert.match(multi, /The client tools `WebSearch`, `brave_web_search` are enabled/)
+
+  const f = await startFakeQuick({})
+  try {
+    const opts = { identity: 'no-websearch-note-acct', log: () => {} }
+    const nonSearchTools = [{ type: 'function', function: { name: 'fetch_content', parameters: { type: 'object', properties: {} } } }]
+    const r1 = await handleChatCompletions({
+      body: { model: 'smart', tools: nonSearchTools, messages: [{ role: 'user', content: 'hi' }] },
+      outpostMgr: fakeMgr(f), options: opts,
+    })
+    assert.equal(r1.status, 200)
+    await r1.json()
+    assert.ok(!f.state.userMessages.at(-1).payload.custom_prompt.includes('Web search note:'))
+
+    const searchTools = [{ type: 'function', function: { name: 'WebSearch', parameters: { type: 'object', properties: {} } } }]
+    const r2 = await handleChatCompletions({
+      body: { model: 'smart', tools: searchTools, tool_choice: 'none', messages: [{ role: 'user', content: 'hi' }] },
+      outpostMgr: fakeMgr(f), options: opts,
+    })
+    assert.equal(r2.status, 200)
+    await r2.json()
+    const p2 = f.state.userMessages.at(-1).payload
+    assert.equal(p2.web_search_enabled, undefined)
+    assert.ok(!p2.custom_prompt.includes('Web search note:'))
   } finally {
     await f.close()
   }
