@@ -53,7 +53,7 @@ import { createSessionStore, SESSION_DEFAULTS } from './lib/sessions.mjs'
 import { MODELS } from './lib/translate.mjs'
 import {
   createSessionStore as createOAuthStore, createDirectBackend,
-  startOAuthLogin, takeDiscovery, keyForSession, accountIdentity, OAuthError, defaultStoreDir, oauthDeviceId, isDeviceId,
+  startOAuthLogin, startDeviceOAuthLogin, takeDiscovery, keyForSession, accountIdentity, OAuthError, defaultStoreDir, oauthDeviceId, isDeviceId,
 } from './lib/oauth.mjs'
 import { createCredManBackend, loadCredManSession, credManDeviceId } from './lib/credman.mjs'
 import { quickUsage } from './lib/usage.mjs'
@@ -277,6 +277,7 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
   // address-bar URL after login. A browser on another computer can't reach
   // the 127.0.0.1 callback: the first paste saves the hop-1 discovery fields
   // and asks for a second attempt, whose paste finishes the login.
+  const isRemoteOrDocker = existsSync('/.dockerenv') || Boolean(process.env.MAGPIE_WEB_URL || process.env.MAGPIE_PUBLIC_URL)
   function oauthPasteSignIn({ label, labels } = {}) {
     return {
       type: 'oauth',
@@ -285,6 +286,42 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
       authorize: async (_inputs, { signal } = {}) => {
         const dir = opts.sessionDir ?? defaultStoreDir()
         const discovery = takeDiscovery(dir)
+        const useDeviceFlow = isRemoteOrDocker || process.env.AWS_QUICK_DEVICE_AUTH === '1'
+        if (discovery && useDeviceFlow) {
+          let started
+          try {
+            started = await startDeviceOAuthLogin({
+              discovery,
+              stage: opts.buildStage || 'prod',
+              timeoutMs: Number(opts.oauthTimeoutMs) || undefined,
+              signal,
+              fetchImpl: opts.fetchImpl,
+              log: opts.log,
+            })
+          } catch (e) {
+            return { type: 'failed', error: `Amazon Quick 设备码登录失败：${String(e?.message ?? e).slice(0, 300)}` }
+          }
+          const { url, userCode, done, cancel } = started
+          return {
+            url,
+            method: 'auto',
+            opened: true,
+            instructions: `【设备码模式 · 免回调】在任意浏览器打开下方链接（确认验证码：${userCode}）并点击「允许」，授权后 Magpie 会自动完成登录，无需复制任何回调地址。`,
+            callback: async (_code, { signal: s } = {}) => {
+              const unwire = wireAbort(s, cancel)
+              try {
+                const sess = await done
+                return saveOAuthSession(sess)
+              } catch (e) {
+                const msg = String(e?.message ?? e)
+                if (e instanceof OAuthError && e.kind === 'abort') return { type: 'failed', error: '登录已取消' }
+                return { type: 'failed', error: `Amazon Quick 设备码登录失败：${msg.slice(0, 300)}` }
+              } finally {
+                unwire()
+              }
+            },
+          }
+        }
         let started
         try {
           started = await startOAuthLogin(startOAuthOpts(signal, { discovery, dir }))
@@ -307,7 +344,12 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
             } catch (e) {
               const msg = String(e?.message ?? e)
               if (e instanceof OAuthError && e.kind === 'discovery-saved') {
-                return { type: 'failed', error: '账号信息已记下。请再点一次「复制登录地址」，登录后把地址栏的地址粘贴回来（15 分钟内有效）。' }
+                return {
+                  type: 'failed',
+                  error: useDeviceFlow
+                    ? '账号租户信息已记下！请再点一次「复制登录地址」，将直接生成免回调设备码链接（点允许即自动完成，无需再粘贴）。'
+                    : '账号信息已记下。请再点一次「复制登录地址」，登录后把地址栏的地址粘贴回来（15 分钟内有效）。',
+                }
               }
               if (e instanceof OAuthError && e.kind === 'paste') return { type: 'failed', error: msg }
               if (e instanceof OAuthError && e.kind === 'abort') return { type: 'failed', error: '登录已取消' }
@@ -322,7 +364,6 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
       },
     }
   }
-  const isRemoteOrDocker = existsSync('/.dockerenv') || Boolean(process.env.MAGPIE_WEB_URL || process.env.MAGPIE_PUBLIC_URL)
   const autoBrowserMethod = oauthSignIn({
     label: '账号登录（浏览器 OAuth，无需桌面端）',
     labels: { zh: '账号登录（浏览器 OAuth，无需桌面端）', 'zh-TW': '帳號登錄（瀏覽器 OAuth，無需桌面端）', en: 'Browser sign-in (OAuth, no desktop app)' },

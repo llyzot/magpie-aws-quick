@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'no
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  createSessionStore, runOAuthLogin, startOAuthLogin, refreshSession, buildSession,
+  createSessionStore, runOAuthLogin, startOAuthLogin, startDeviceOAuthLogin, refreshSession, buildSession,
   keyForSession, createDirectBackend, OAuthError, rememberDiscovery, takeDiscovery,
   oauthDeviceId, isDeviceId,
 } from '../lib/oauth.mjs'
@@ -396,4 +396,56 @@ test('oauthDeviceId: generated once per account, persisted, and stable across ba
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('startDeviceOAuthLogin: registers device client, polls pending -> token, fetches user-info', async () => {
+  let polls = 0
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url)
+    const body = init.body ? JSON.parse(init.body) : {}
+    if (u.endsWith('/client/register')) {
+      assert.ok(body.grantTypes.includes('urn:ietf:params:oauth:grant-type:device_code'))
+      return new Response(JSON.stringify({ clientId: 'dev-cid', clientSecret: 'dev-sec' }), { status: 200 })
+    }
+    if (u.endsWith('/device_authorization')) {
+      assert.equal(body.startUrl, 'https://identitycenter.amazonaws.com/ssoins-test')
+      return new Response(JSON.stringify({
+        deviceCode: 'dc-123',
+        userCode: 'ABCD-1234',
+        verificationUriComplete: 'https://us-east-1.signin.aws/platform/authorize?code=ABCD-1234',
+        expiresIn: 600,
+        interval: 0.05,
+      }), { status: 200 })
+    }
+    if (u.endsWith('/token')) {
+      polls++
+      if (polls === 1) {
+        return new Response(JSON.stringify({ error: 'authorization_pending' }), { status: 400 })
+      }
+      return new Response(JSON.stringify({
+        accessToken: 'at-dev',
+        refreshToken: 'rt-dev',
+        idToken: 'id-dev',
+        expiresIn: 3600,
+      }), { status: 200 })
+    }
+    if (u.includes('/integration/quick-work/user-info')) {
+      return new Response(JSON.stringify({ email: 'dev@example.com', userArn: 'arn:aws:quicksight:us-east-1:123:user/default/dev' }), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const { url, userCode, done } = await startDeviceOAuthLogin({
+    discovery: {
+      issuer_url: 'https://identitycenter.amazonaws.com/ssoins-test',
+      tenant_url: 'https://qbs-test.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev',
+      idc_region: 'us-east-1',
+    },
+    fetchImpl,
+  })
+  assert.equal(userCode, 'ABCD-1234')
+  assert.ok(url.startsWith('https://us-east-1.signin.aws/'))
+  const sess = await done
+  assert.equal(polls, 2)
+  assert.equal(sess.email, 'dev@example.com')
+  assert.equal(sess.tokens.refresh_token, 'rt-dev')
 })
